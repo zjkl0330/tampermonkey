@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         云析直链 · 网盘直链下载助手
 // @namespace    https://github.com/CYQawa/YunX
-// @version      1.16.0
+// @version      1.16.1
 // @author       云析直链（YunX 移植）
 // @description  夸克 / UC / 123 / 115 / 天翼 / 移动 / 百度 / 迅雷 / 阿里 / 城通 网盘分享直链解析，附分享页去广告：自动列目录、8 线程分片下载、暂停续传，可导出 IDM / Aria2 / cURL 命令。无口令、无授权码，装上即用。
 // @license      AGPL-3.0-or-later
@@ -93,7 +93,7 @@
    * 0. 常量
    * ===================================================================== */
 
-  const APP = { name: '云析直链', version: '1.16.0' };
+  const APP = { name: '云析直链', version: '1.16.1' };
 
   // 夸克 PC 客户端 UA：列表 / 取链接口都校验它
   const UA_QUARK =
@@ -5295,14 +5295,25 @@
   }
 
   function mountUI() {
-    if (state.mounted) return;
+    // 注意：不能只看 state.mounted。SPA 换掉 <body>/<html>、或者脚本热更新后，
+    // 标记还留着但宿主节点已经不在文档里，旧写法会直接 return，面板永久不再出现。
+    const alive = document.getElementById('yunx-panlink-host');
+    if (state.mounted && alive && alive.isConnected) return;
+    if (state.mounted && !alive) {
+      state.mounted = false;               // 宿主没了 → 认为是脏状态，重建一次
+      try { window.__YX_UI__ = 0; } catch (e) { /* ignore */ }
+    }
     state.mounted = true;
 
     // 同一个页面被注入两次很常见：浏览器自带脚本引擎 + 油猴各注入一份，
     // 或者脚本更新后旧实例还挂在页面上。两份都有自己的悬浮球，就变成两个球。
     // 这里用 window 级标记互斥，并把别人挂的 host 清掉，保证页面上只有一个。
     try {
-      if (window.__YX_UI__) { return; }
+      if (window.__YX_UI__) {
+        const other = document.getElementById('yunx-panlink-host');
+        if (other && other.isConnected) return;   // 真的有一份活着，不重复挂
+        window.__YX_UI__ = 0;                     // 脏标记，重建
+      }
       window.__YX_UI__ = 1;
     } catch (e) { /* ignore */ }
     try {
@@ -5779,7 +5790,13 @@
   }
 
   function openPanel() {
-    const root = getRoot();
+    let root = getRoot();
+    if (!root) {
+      // 宿主没挂上（首次挂载失败 / 被页面重渲染清掉）：先重建一次再继续，
+      // 否则菜单点了会静默无反应，用户只会觉得「功能没加载」。
+      safeRun('mountUI.open', () => { state.mounted = false; mountUI(); });
+      root = getRoot();
+    }
     if (!root) return;
     state.open = true;
     state.navLock = false;    // 每次打开面板都重新跟一次页面目录
@@ -6585,21 +6602,50 @@
     }
   }
 
-  function boot() {
-    DL.restore();
-    mountUI();
-    hookPageButtons();
-    initAdBlock();
-    hookMineDir();
-    bindPageSelectionWatcher();
+  // 单步容错：任何一个 hook 抛错都不该带走后面的功能，尤其是油猴菜单入口。
+  // 之前 boot() 是顺序直调，mountUI 一旦在某个浏览器内核上抛错，
+  // 后面的 GM_registerMenuCommand 全部不执行 —— 用户看到的就是「没球、没菜单、没设置」。
+  function safeRun(tag, fn) {
+    try { fn(); } catch (e) {
+      try { console.warn('[云析] ' + tag + ' 失败：', e); } catch (_) { /* ignore */ }
+    }
+  }
 
-    try {
-      if (typeof GM_registerMenuCommand === 'function') {
-        GM_registerMenuCommand('⚡ 打开直链面板', () => openPanel());
-        GM_registerMenuCommand('⚙ 云析直链设置', () => { state.settingsOpen = true; openPanel(); render(); });
-        GM_registerMenuCommand('🔍 诊断当前网盘', () => { diagnoseMine(); });
-      }
-    } catch (e) { /* ignore */ }
+  function boot() {
+    // 菜单最先注册：哪怕 UI 挂了，也能从油猴菜单打开面板 / 跑诊断
+    safeRun('menu', () => {
+      if (typeof GM_registerMenuCommand !== 'function') return;
+      GM_registerMenuCommand('⚡ 打开直链面板', () => openPanel());
+      GM_registerMenuCommand('⚙ 云析直链设置', () => { state.settingsOpen = true; openPanel(); render(); });
+      GM_registerMenuCommand('🔍 诊断当前网盘', () => { diagnoseMine(); });
+    });
+
+    safeRun('restore', () => DL.restore());
+    safeRun('mountUI', () => mountUI());
+
+    // 第一次没挂上（页面还没就绪 / 某步抛错）就退避重试，别让用户只看到空白
+    if (!document.getElementById('yunx-panlink-host')) {
+      let tries = 0;
+      const retry = () => {
+        if (document.getElementById('yunx-panlink-host')) return;
+        if (tries >= 4) {
+          // 重试到头还是挂不上：给一句人话，别让用户对着空白页面猜
+          try {
+            alert('云析直链：面板未能挂载。\n可能是浏览器内核不支持 Shadow DOM，或页面 CSP 拦截。\n按 F12 打开控制台，搜索 [云析] 可看到具体报错。');
+          } catch (e) { /* ignore */ }
+          return;
+        }
+        tries += 1;
+        safeRun('mountUI.retry', () => { state.mounted = false; mountUI(); });
+        if (!document.getElementById('yunx-panlink-host')) setTimeout(retry, 700 * tries);
+      };
+      setTimeout(retry, 600);
+    }
+
+    safeRun('hookButtons', () => hookPageButtons());
+    safeRun('adBlock', () => initAdBlock());
+    safeRun('hookMineDir', () => hookMineDir());
+    safeRun('pageSelection', () => bindPageSelectionWatcher());
 
     // 只在分享页自动预解析
     if (detectPlatform(location.href)) preloadFor(location.href);
