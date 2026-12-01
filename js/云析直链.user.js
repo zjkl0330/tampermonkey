@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         云析直链 · 网盘直链下载助手
 // @namespace    https://github.com/CYQawa/YunX
-// @version      1.16.1
+// @version      1.16.2
 // @author       云析直链（YunX 移植）
 // @description  夸克 / UC / 123 / 115 / 天翼 / 移动 / 百度 / 迅雷 / 阿里 / 城通 网盘分享直链解析，附分享页去广告：自动列目录、8 线程分片下载、暂停续传，可导出 IDM / Aria2 / cURL 命令。无口令、无授权码，装上即用。
 // @license      AGPL-3.0-or-later
@@ -93,7 +93,7 @@
    * 0. 常量
    * ===================================================================== */
 
-  const APP = { name: '云析直链', version: '1.16.1' };
+  const APP = { name: '云析直链', version: '1.16.2' };
 
   // 夸克 PC 客户端 UA：列表 / 取链接口都校验它
   const UA_QUARK =
@@ -137,6 +137,8 @@
   };
 
   const BLOB_LIMIT = 200 * 1024 * 1024; // 脚本代下（走内存）上限
+  // 手机内存金贵，blob 要整份驻留，超过这个数就别硬扛，宁可让浏览器直链下载
+  const MOBILE_BLOB_LIMIT = 80 * 1024 * 1024;
 
   /* =======================================================================
    * 1. 基础工具
@@ -3799,18 +3801,21 @@
   }
 
   // 浏览器直接打开：桌面先占标签页，避免 await 后被弹窗拦截
-  async function openInTab(item) {
+  // preLink：调用方已经取过链时直接复用，省一次请求（也避免撞频控）
+  async function openInTab(item, preLink) {
     let tab = null;
     if (!IS_MOBILE) {
       try { tab = window.open('about:blank', '_blank'); } catch (e) { tab = null; }
     }
-    let link;
-    try {
-      link = await resolveLink(item);
-    } catch (e) {
-      if (tab) tab.close();
-      toastRootPush(e.message || '取链失败', 'err');
-      return;
+    let link = preLink || null;
+    if (!link) {
+      try {
+        link = await resolveLink(item);
+      } catch (e) {
+        if (tab) tab.close();
+        toastRootPush(e.message || '取链失败', 'err');
+        return;
+      }
     }
     const needHeader = link.guest || !!link.headers.Cookie;
     const domain = state.platform.id === 'quark' ? 'quark.cn' : (state.platform.id === 'uc' ? 'uc.cn' : '');
@@ -3820,7 +3825,9 @@
 
     if (IS_MOBILE) {
       // 手机上新开标签大多被拦，直接触发下载更像原生行为
-      triggerDownload(link.url, item.name);
+      // 注意：跨域 URL 上 download 会被浏览器忽略，这里是尽力而为，
+      // 真要保证名字得走上面的 blob 通道（doDownload 已经优先试过了）
+      triggerDownload(link.url, item.saveName || item.name);
       toastRootPush('已交给浏览器下载，进度看系统「下载」列表', 'ok');
       return;
     }
@@ -3868,7 +3875,39 @@
     const mode = settings.downloadMode === 'auto'
       ? ((autoBrowser || forceBrowser) ? 'browser' : 'engine')
       : settings.downloadMode;
-    if (mode === 'browser') { await openInTab(item); return; }
+    if (mode === 'browser') {
+      /* 跨域直链上，脚本给的名字是留不住的：
+       *   window.open(url) / a[href=url][download=name]
+       * 对非同源 URL 都会忽略 download 属性，最终名字由 CDN 的 Content-Disposition
+       * 或 URL 末段决定。迅雷的 octet-stream 直链末段是一串 file_id，存下来就是
+       * 「VP60XMvpk...」这种没有扩展名的文件 —— 手机装 APK 时正是卡在这里。
+       * 有 GM 通道时先把内容抓成 blob，再用同源的 blob: URL 存盘，名字才由我们说了算。
+       */
+      const cap = IS_MOBILE ? MOBILE_BLOB_LIMIT : BLOB_LIMIT;
+      const guess = Number(item.size || 0);
+      if (HAS_GM_XHR && !item._noBlob && (!guess || guess <= cap)) {
+        try {
+          const link = await resolveLink(item);
+          if (link && link.url && await blobDownload(item, link)) return;
+          /* 走到这里说明这条 CDN 链抓不下来（多半是 CORS 不给 blob）。
+           * 桌面重新 window.open 会被弹窗拦截，所以只打标不硬开：
+           * 用户再点一次就走缓存直链的老路，名字由 CDN 决定。
+           */
+          item._noBlob = true;
+          if (link && link.url) {
+            toastRootPush('这条直链取不下来，再点一次下载将改用浏览器直链（文件名可能由服务器决定）', 'warn', 6500);
+            return;
+          }
+        } catch (e) {
+          // 取链失败就别卡住，退回开标签这条老路
+        }
+      } else if (HAS_GM_XHR && guess > cap) {
+        toastRootPush(`文件 ${fmtSize(guess)} 超过代下上限，改由浏览器直链下载；` +
+          '若保存的文件名不对，用「⋯ → Aria2 命令」，清单里已经带 -o 正确文件名', 'warn', 7000);
+      }
+      await openInTab(item);
+      return;
+    }
     if (mode === 'blob') {
       try {
         const link = await resolveLink(item);
@@ -3883,7 +3922,15 @@
   }
 
   async function blobDownload(item, link) {
-    toastRootPush(`开始下载 ${item.name}（脚本代下，最多 ${fmtSize(BLOB_LIMIT)}）`);
+    // 落盘名字：递归下载带目录前缀（saveName），单文件就是原名
+    const name = item.saveName || item.name || 'download';
+    // blob 会整份驻留内存，超上限时早期就拦下，别让浏览器标签页被 OOM 干掉
+    const cap = IS_MOBILE ? MOBILE_BLOB_LIMIT : BLOB_LIMIT;
+    if (link && link.size > 0 && link.size > cap) {
+      toastRootPush(`文件 ${fmtSize(link.size)} 超过代下上限 ${fmtSize(cap)}，已改由浏览器直链下载`, 'warn');
+      return false;
+    }
+    toastRootPush(`开始下载 ${name}（脚本代下，最多 ${fmtSize(cap)}）`);
     try {
       const blob = await gmRequest({
         url: link.url,
@@ -3898,16 +3945,21 @@
         }
       }).then((r) => r.response);
 
+      /* 同源 blob: URL 上 download 属性是生效的，这是唯一能保证文件名的一条路。
+       * 直链直接开标签的话，迅雷会把文件存成 file_id，连 .apk 后缀都没有。
+       */
       const a = document.createElement('a');
       a.href = URL.createObjectURL(blob);
-      a.download = item.name || 'download';
+      a.download = name;
       document.body.appendChild(a);
       a.click();
       setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 15000);
       updateProgress(item.fid, 100);
-      toastRootPush('下载完成，已交给浏览器保存', 'ok');
+      toastRootPush(`下载完成：${name}，已交给浏览器保存`, 'ok');
+      return true;
     } catch (e) {
       toastRootPush('代下失败：' + (e.message || '未知错误'), 'err');
+      return false;
     }
   }
 
@@ -4615,9 +4667,22 @@
     for (let i = 0; i < targets.length; i++) {
       const it = targets[i];
       try {
-        await resolveLink(it);
-        if (browserMode) await openInTab(it);
-        else DL.start(it).catch(() => {});
+        const link = await resolveLink(it);
+        /* 浏览器直下（迅雷/百度这类）名字会被 CDN 顶掉，存成 file_id 那种无后缀名。
+         * 有 GM 通道且单个文件不超上限时，按顺序一个个抓成 blob 再存，
+         * 名字和目录前缀（saveName）都能保住；串行是为了不把内存顶爆。
+         */
+        const blobCap = IS_MOBILE ? MOBILE_BLOB_LIMIT : BLOB_LIMIT;
+        if (browserMode && HAS_GM_XHR && !it._noBlob && link && (!link.size || link.size <= blobCap)) {
+          if (!await blobDownload(it, link)) {
+            it._noBlob = true;
+            await openInTab(it, link);
+          }
+        } else if (browserMode) {
+          await openInTab(it, link);
+        } else {
+          DL.start(it).catch(() => {});
+        }
         ok++;
       } catch (e) {
         fail++;

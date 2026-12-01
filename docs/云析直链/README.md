@@ -201,6 +201,17 @@ sessionStorage.token：有（312 字符）
 > ④ `openPanel()` 发现宿主缺失会先重建再开，重试 4 次仍失败弹一句人话说明是「内核不支持 Shadow DOM 还是 CSP 拦截」。
 > 四个场景都用真实分享页验证过：正常挂载 / 脏标记自愈 / `attachShadow` 抛错时菜单仍在 / 宿主被移除后点菜单能拉起面板。
 
+> **v1.16.2 修的是「下载下来文件名不对」**：迅雷、百度这类标了 `forceBrowser` 的平台，下载是「开新标签直接打直链」。
+> 浏览器对**非同源 URL 会忽略 `a[download]`**，最终名字由 CDN 的 `Content-Disposition` 或 URL 末段决定 ——
+> 迅雷给的是 `attachment; filename="VP60XMvpkF6o6F0tpY4xzTEyA1"`，存下来就是一串 file_id，**连 `.apk` 后缀都没有**，
+> 手机上装包直接报「解析包错误」。现在改成：有 GM 通道且文件不超上限时，先把内容抓成 blob，
+> 再用同源的 `blob:` URL + `a.download = item.saveName || item.name` 存盘，名字由脚本说了算；
+> 手机端上限 80 MB（blob 整份驻留内存，别把标签页 OOM 掉），桌面仍按 200 MB。
+> 抓不下来的链路（CDN 不给 CORS）打标记后回落老路径，并在 toast 里说明「文件名可能由服务器决定」。
+> 批量下载同样处理，串行抓取避免内存叠高。
+> 用例 `tests/yunx/test_filename_keep.py` 同时跑了对照组：同一条直链走跨域 `a[download]` 时确实被存成 `VP60XMvpk...`，
+> 证明原因判断成立，不是猜的。
+
 ### 操作逻辑：几个容易踩的地方（v1.16.0 自查后写的）
 
 这些不是新功能，是「用了会出事」的细节，之前只在代码里，现在写明了：

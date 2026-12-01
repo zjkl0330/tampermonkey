@@ -31,6 +31,7 @@ CASES = {
     'test_link_ttl.py':     ['缓存后重取: True', "链接序号: ['1', '1', '2']"],
     'test_folder_export.py': ['有 mkdir: True', '带目录参数: True', '文件数: 25'],
     'test_dl_queue.py':     ['并发不超过 3: True', '确实有排队: True'],
+    'test_filename_keep.py': ['名字正确: True', '原因确认(对照组不是 .apk): True'],
 
     'test_uc_mine.py':      ['测试UC号', '已复制 1 条'],
     'test_uc_share.py':     ['已复制直链', 'transfer_share/detail'],
