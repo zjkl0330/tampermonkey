@@ -49,6 +49,7 @@ CASES = {
     'test_xl_share.py':     ['分享文件.zip'],
     'test_xl_edge.py':      ['读不到登录令牌', '登录失效'],
     'test_xl_follow.py':    ['333'],
+    'test_xl_restore.py':   ['A 复用成功: True', 'A 未重复转存: True', 'B 透出真实原因: True'],
 
     'test_bd_mine.py':      ['[ok] 复制', '登录失效'],
     'test_bd_noauth.py':    ['未授权', "'authBtn': True"],

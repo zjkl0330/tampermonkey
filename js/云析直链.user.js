@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         云析直链 · 网盘直链下载助手
 // @namespace    https://github.com/CYQawa/YunX
-// @version      1.16.2
+// @version      1.16.3
 // @author       云析直链（YunX 移植）
 // @description  夸克 / UC / 123 / 115 / 天翼 / 移动 / 百度 / 迅雷 / 阿里 / 城通 网盘分享直链解析，附分享页去广告：自动列目录、8 线程分片下载、暂停续传，可导出 IDM / Aria2 / cURL 命令。无口令、无授权码，装上即用。
 // @license      AGPL-3.0-or-later
@@ -93,7 +93,7 @@
    * 0. 常量
    * ===================================================================== */
 
-  const APP = { name: '云析直链', version: '1.16.2' };
+  const APP = { name: '云析直链', version: '1.16.3' };
 
   // 夸克 PC 客户端 UA：列表 / 取链接口都校验它
   const UA_QUARK =
@@ -2691,6 +2691,11 @@
         return new Error('迅雷验证码失效，点刷新重试一次即可');
       }
       const msg = (json && (json.error_description || json.error)) || '未知错误';
+      // 空间不足是最常见的一种，光把英文码甩给用户没用，得说清下一步做什么
+      if (/quota|space|storage|full|容量|空间/i.test(`${msg} ${(json && json.error) || ''}`)) {
+        return new Error('迅雷云盘空间不足：先删几个文件腾出地方，' +
+          '或改在网页点「保存到云盘」后从「我的迅雷云盘」下载');
+      }
       return new Error(`迅雷返回：${msg}`);
     },
 
@@ -2835,28 +2840,45 @@
     async link(ctx, file) {
       if (ctx && ctx.mine) return this.mineLink(ctx, file);
       if (!ctx.token) throw new Error('迅雷取链需要登录：请先在 pan.xunlei.com 登录账号');
-      const tk = await xlToken('POST:/drive/v1/share/restore');
-      const res = await gmRequest({
-        method: 'POST',
-        url: 'https://api-pan.xunlei.com/drive/v1/share/restore',
-        headers: Object.assign(this._h(tk, ctx), { 'Content-Type': 'application/json' }),
-        data: JSON.stringify({
-          share_id: ctx.id,
-          pass_code_token: ctx.passToken || '',
-          parent_id: '',
-          ancestor_ids: [],
-          file_ids: [file.fid],
-          specify_parent_id: false
-        })
-      });
-      const j = parseJSON(res, '迅雷转存失败');
-      const trace = (((j.data || {}).params) || {}).trace_file_ids || '';
-      let newId = '';
-      try {
-        const map = JSON.parse(trace);
-        newId = map[file.fid] || '';
-      } catch (e) { /* ignore */ }
-      if (!newId) throw new Error('迅雷转存未返回文件（可能空间不足）');
+
+      /* 转存是有代价的：占云盘空间，而且同名文件再转一次会被服务端拒掉
+       * （常见回报是 trace_file_ids 为空，前端只能猜「空间不足」）。
+       * 所以先到根目录按「同名 + 同大小」找一遍：上次转存留下的副本直接复用，
+       * 既不占新空间，也不会踩到重复转存。
+       */
+      let newId = await this.findInRoot(ctx, file);
+
+      if (!newId) {
+        const tk = await xlToken('POST:/drive/v1/share/restore');
+        const res = await gmRequest({
+          method: 'POST',
+          url: 'https://api-pan.xunlei.com/drive/v1/share/restore',
+          headers: Object.assign(this._h(tk, ctx), { 'Content-Type': 'application/json' }),
+          data: JSON.stringify({
+            share_id: ctx.id,
+            pass_code_token: ctx.passToken || '',
+            parent_id: '',
+            ancestor_ids: [],
+            file_ids: [file.fid],
+            specify_parent_id: false
+          })
+        });
+        const j = parseJSON(res, '迅雷转存失败');
+        // 接口给了错误码就照实说，别再统一糊成「空间不足」
+        if (j && j.error) throw this.mineFail(j);
+        const trace = (((j.data || {}).params) || {}).trace_file_ids || '';
+        try {
+          const map = JSON.parse(trace);
+          newId = map[file.fid] || '';
+        } catch (e) { /* ignore */ }
+
+        // 有些账号转存成功但接口不回 trace_file_ids，回查一次根目录
+        if (!newId) newId = await this.findInRoot(ctx, file);
+        if (!newId) {
+          throw new Error('迅雷转存没返回文件：云盘可能已满或该文件已在盘内。' +
+            '可以先在网页点「保存到云盘」，再打开 pan.xunlei.com 用「我的迅雷云盘」直接下载');
+        }
+      }
 
       const tk2 = await xlToken(`GET:/drive/v1/files/${newId}`);
       const r2 = await gmRequest({
@@ -2875,6 +2897,21 @@
         filename: file.name,
         size: Number(d.size || file.size || 0)
       };
+    },
+
+    /* 在云盘根目录按「同名 + 同大小」找文件。
+     * 两处用得上：① 转存接口没回 trace_file_ids 时兜底；
+     * ② 上次已经转存过的文件直接复用，既省空间也不触发重复转存。
+     */
+    async findInRoot(ctx, file) {
+      try {
+        const list = await this.mineList(ctx, '0');
+        const want = String(file.name || '');
+        const size = Number(file.size || 0);
+        if (!want) return '';
+        const hit = list.find((f) => !f.dir && f.name === want && (!size || !f.size || f.size === size));
+        return hit ? String(hit.fid) : '';
+      } catch (e) { return ''; }
     }
   };
 
@@ -3899,7 +3936,12 @@
             return;
           }
         } catch (e) {
-          // 取链失败就别卡住，退回开标签这条老路
+          /* 取链这一步就失败了（转存被拒 / 空间不足 / 登录态过期），
+           * 开标签也没意义 —— 反而会再取一次链，迅雷那边就是再转存一次。
+           * 直接把真实原因说出来，别让用户看两遍。
+           */
+          toastRootPush(e.message || '取链失败', 'err', 5000);
+          return;
         }
       } else if (HAS_GM_XHR && guess > cap) {
         toastRootPush(`文件 ${fmtSize(guess)} 超过代下上限，改由浏览器直链下载；` +
